@@ -1,4 +1,4 @@
-name: ProofMesh 274 real certificate and lease acceptance
+name: ProofMesh 408 integrated certificate and lease acceptance
 on:
   push:
     branches: [verify/pm274-cert-http-lean436]
@@ -25,12 +25,19 @@ jobs:
           --health-retries 15
     env:
       PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
+      CANDIDATE_SHA: 1fdf6f72c7d4da1ed9cca8368525de1be05c95a4
     steps:
       - name: Check out ProofMesh verification branch
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: puzi12138/ProofMesh
-          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the exact integrated PR candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: puzi12138/ProofMesh
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: proofmesh-candidate
           persist-credentials: false
       - name: Check out the pinned public Goldbach checker and library roots
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -85,20 +92,21 @@ jobs:
           df -h "$RUNNER_TEMP"
       - name: Build the combined Rust Host and release Worker
         shell: bash
+        working-directory: proofmesh-candidate
         run: |
-          git merge-base --is-ancestor d0ec64d9ae1ede0df72598b36dcead30a5bebd1f HEAD
-          git diff --exit-code d0ec64d9ae1ede0df72598b36dcead30a5bebd1f HEAD -- rust proofmesh scripts
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           rustup toolchain install 1.89.0 --profile minimal
           cargo +1.89.0 build --locked --manifest-path rust/Cargo.toml -p pm-host
           python scripts/build_worker.py --out "$RUNNER_TEMP/worker" > "$RUNNER_TEMP/worker-manifest.log"
+          test "$(jq -r .engine_commit "$RUNNER_TEMP/worker/worker-bundle.json")" = "$CANDIDATE_SHA"
           python -I "$RUNNER_TEMP/worker/worker.pyz" --version
           python -m venv "$RUNNER_TEMP/python"
           "$RUNNER_TEMP/python/bin/python" -m pip install 'psycopg[binary]==3.3.10'
-      - name: Measure Mathlib admission budgets and verify leases and stored certificates
+      - name: Verify full Mathlib admission and check certificate leases and receipts against PostgreSQL
         shell: bash
         run: |
           "$RUNNER_TEMP/python/bin/python" .github/pm274-acceptance/run.py \
-            --checkout "$PWD" --fallback "$PWD/python-fallback" \
-            --host "$PWD/rust/target/debug/pm-host" \
+            --checkout "$PWD/proofmesh-candidate" --fallback "$PWD/python-fallback" \
+            --host "$PWD/proofmesh-candidate/rust/target/debug/pm-host" \
             --worker "$RUNNER_TEMP/worker/worker.pyz" \
             --lean-project "$PWD/pinned-goldbach/lean"

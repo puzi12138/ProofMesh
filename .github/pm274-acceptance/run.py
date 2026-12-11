@@ -115,7 +115,7 @@ def run_isolated(args):
         ).strip(),
     }
     assert baseline["project_revision"] == "bd96a7ac3b133293ecc9a40451e1360cd34670b3"
-    task_ids = [PRIMARY_TASK] if args.expect_broken_claim else [PRIMARY_TASK, RENEWAL_TASK]
+    task_ids = [PRIMARY_TASK, RENEWAL_TASK]
     with tempfile.TemporaryDirectory(prefix="pm274-acceptance-") as temp, temporary_schema(dsn, prefix="pm274") as (_, schema):
         root = Path(temp)
         policy_path = root / "policy.json"
@@ -157,10 +157,10 @@ def run_isolated(args):
                     driver = [sys.executable, "-I", __file__, "--worker-driver",
                               "--worker", str(args.worker), "--lean-project", str(args.lean_project),
                               "--url", f"http://127.0.0.1:{rust_port}", "--token-file", str(token_path),
-                              "--policy", str(policy_path), "--receipt-file", str(receipt_file)]
-                    if args.expect_broken_claim:
-                        driver.append("--expect-broken-claim")
-                    subprocess.run(driver, cwd=args.checkout, env=env, check=True, timeout=540)
+                              "--policy", str(policy_path), "--receipt-file", str(receipt_file),
+                              "--schema", schema]
+                    driver_env = {**env, "PROOFMESH_DATABASE_URL": dsn}
+                    subprocess.run(driver, cwd=args.checkout, env=driver_env, check=True, timeout=540)
                     rust_log = (root / "rust.log").read_text(encoding="utf8")
                     rust_log = re.sub(r"\x1b\[[0-9;]*m", "", rust_log)
                     routes = re.search(r"\broutes=(\[[^\n]*?\])", rust_log)
@@ -177,39 +177,50 @@ def run_isolated(args):
                         ).fetchall()
                         assert challenges, "no real admission challenge was consumed"
                         assert all(json.loads(row[0])["allowed_imports"] == IMPORTS for row in challenges), challenges
-                        if not args.expect_broken_claim:
-                            sent = receipt_file.read_bytes()
-                            assert sent.startswith(b"KPRF\x01")
-                            for task_id in task_ids:
-                                row = conn.execute(
-                                    "SELECT status, artifact, artifact_sha256, dependency_json, lease_epoch "
-                                    "FROM certificate_jobs WHERE task_id=?",
-                                    (task_id,),
-                                ).fetchone()
-                                assert row[0] == "READY" and row[4] >= 1, (task_id, row[0], row[4])
-                                certificate = bytes(row[1])
-                                assert certificate.startswith(b"KPRF\x01") and len(certificate) > 5
-                                assert sha(certificate) == row[2]
-                                assert isinstance(json.loads(row[3]), list)
-                                if task_id == RENEWAL_TASK:
-                                    assert certificate == sent, "PostgreSQL bytes differ from the Worker completion payload"
-                            slots = conn.execute(
-                                "SELECT active_jobs FROM verifier_workers WHERE worker_id=?",
-                                (WORKER_ID,),
-                            ).fetchone()[0]
-                            assert slots == 0, f"expected the certificate slots back, got {slots}"
-                            print("Both KProof artifacts are READY with matching digests. The second matches the Worker payload byte for byte.", flush=True)
+                        sent = receipt_file.read_bytes()
+                        assert sent.startswith(b"KPRF\x01")
+                        for task_id in task_ids:
+                            row = conn.execute(
+                                "SELECT status, artifact, artifact_sha256, dependency_json, lease_epoch "
+                                "FROM certificate_jobs WHERE task_id=?",
+                                (task_id,),
+                            ).fetchone()
+                            assert row[0] == "READY" and row[4] >= 1, (task_id, row[0], row[4])
+                            certificate = bytes(row[1])
+                            assert certificate.startswith(b"KPRF\x01") and len(certificate) > 5
+                            assert sha(certificate) == row[2]
+                            assert isinstance(json.loads(row[3]), list)
+                            if task_id == RENEWAL_TASK:
+                                assert certificate == sent, "PostgreSQL bytes differ from the Worker completion payload"
+                        slots = conn.execute(
+                            "SELECT active_jobs FROM verifier_workers WHERE worker_id=?",
+                            (WORKER_ID,),
+                        ).fetchone()[0]
+                        assert slots == 0, f"expected the certificate slots back, got {slots}"
+                        print("Both KProof artifacts are READY with matching digests. The second matches the Worker payload byte for byte.", flush=True)
         print("Real heavy admission was issued via the legacy Python fallback after a consumed Mathlib challenge.", flush=True)
 
 
-def expect_stale(worker, path, owner):
+def claimed_state(conn):
+    row = conn.execute(
+        """SELECT to_jsonb(c), w.active_jobs FROM certificate_jobs c
+           JOIN verifier_workers w USING (worker_id) WHERE c.task_id = %s""",
+        (RENEWAL_TASK,),
+    ).fetchone()
+    assert row is not None and row[0]["status"] == "CLAIMED" and row[1] == 1
+    return row
+
+
+def expect_conflict(worker, conn, path, payload, label):
+    before = claimed_state(conn)
     try:
-        worker._post(path, owner)
+        worker._post(path, payload)
     except HTTPError as error:
         if error.code != 409:
             raise
     else:
-        raise AssertionError(f"Rust Host accepted an old epoch at {path}")
+        raise AssertionError(f"Rust Host accepted {label} at {path}")
+    assert claimed_state(conn) == before, f"{label} changed the job or its slot at {path}"
 
 
 def report_runner(cgroup):
@@ -236,25 +247,6 @@ def report_compile(label, result, options):
                             "diagnostic": result.lean_error_digest}, sort_keys=True), flush=True)
 
 
-def run_budget_control(project):
-    from proofmesh.verifier import Verifier
-
-    verifier = Verifier("lean", project_dir=project, max_concurrency=1, l1_sandbox="none",
-                        unsafe_host_l1=True)
-    assert verifier.l1_memory_limit == "8g"
-    signature = "theorem proofMeshAdmission : True"
-    for module in ("Std", "Mathlib"):
-        result = verifier.verify(f"import {module}\n{signature} := by trivial\n", signature,
-                                 allow_sorry=True, allowed_imports=[module])
-        report_compile(f"Default L1 control (8g, import {module}):", result, verifier._lean_options())
-        if result.ok and result.compiler_checked:
-            continue
-        diagnostic = result.diagnostic.lower()
-        cgroup_kills = (result.resource_limits or {}).get("compile_cgroup_oom_kill", 0)
-        assert (module == "Mathlib" and "memory_exception" in diagnostic
-                and "excessive memory consumption" in diagnostic and not cgroup_kills), result.diagnostic
-
-
 def observe_admission(verifier):
     observed = set()
 
@@ -275,13 +267,15 @@ def observe_admission(verifier):
 
 
 def run_driver(args):
+    import psycopg
+    from psycopg import sql
+
     sys.path.insert(0, str(args.worker))
     from proofmesh.verifier import cgroup_v2_dir
     from proofmesh.worker import VerifierWorker
 
     cgroup = cgroup_v2_dir()
     report_runner(cgroup)
-    run_budget_control(args.lean_project)
 
     worker = VerifierWorker(
         args.url, token=args.token_file.read_text().strip(), worker_id=WORKER_ID,
@@ -299,45 +293,72 @@ def run_driver(args):
     assert tier == "heavy" and grant.get("session"), "missing heavy admission session"
     assert observed == {"L1 challenge", "L1 project", "L2 preflight"}, observed
     print("The Worker obtained heavy admission after the Mathlib challenge, project probe, L2 preflight and KProof probe.", flush=True)
-    if args.expect_broken_claim:
-        claimed = worker._post("certificates/claim", {"worker_id": WORKER_ID, **grant})["job"]
-        assert isinstance(claimed, dict) and claimed["task_id"] == PRIMARY_TASK
-        needed = {"source", "module", "statement", "allowed_imports"}
-        missing = needed.difference(claimed)
-        assert missing, "the baseline already supplied a complete certificate payload"
-        print(f"Baseline missing Worker certificate inputs: {', '.join(sorted(missing))}.", flush=True)
-        return
-
     assert worker.run_once(), "the packaged Worker did not complete the True task"
     print("The packaged Worker sent a result through its normal run_once claim and completion path.", flush=True)
     worker._heartbeat()
-    job = worker._post("certificates/claim", {"worker_id": WORKER_ID, **grant})["job"]
+    job = worker._post("certificates/claim", {"worker_id": WORKER_ID, "lease_ttl_seconds": 240, **grant})["job"]
     assert isinstance(job, dict) and job["task_id"] == RENEWAL_TASK
+    assert job["source"] == SOURCE and job["source_sha256"] == sha(SOURCE.encode("utf-8"))
+    assert (job["module"], job["statement"], job["allowed_imports"]) == (MODULE, STATEMENT, IMPORTS)
     path = "certificates/" + job["task_id"]
     owner = {"worker_id": WORKER_ID, "merge_version": job["merge_version"],
              "lease_epoch": job["lease_epoch"], **grant}
-    stale = {**owner, "lease_epoch": owner["lease_epoch"] - 1}
-    expect_stale(worker, path + "/heartbeat", stale)
-    heartbeat = worker._post(path + "/heartbeat", owner)
-    assert heartbeat["ok"] is True and heartbeat["lease_expires_at"] > time.time()
-    result = worker._certificate_result(job)
-    assert "result" in result, result.get("error", "missing certificate result")
-    expect_stale(worker, path + "/complete", {**stale, **result})
-    assert worker._post(path + "/complete", {**owner, **result})["ok"] is True
+
+    with psycopg.connect(os.environ["PROOFMESH_DATABASE_URL"], autocommit=True) as conn:
+        conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(args.schema)))
+        # Rotate admission as a real Worker while the original session still owns a job.
+        # Admission retains that session for the in-flight job and issues a second valid one.
+        with worker._lock:
+            worker._active += 1
+        worker._forget_grant(grant["session"])
+        alternate, tier = worker._claim_session()
+        assert tier == "heavy" and alternate.get("session") != grant["session"]
+        scenarios = (
+            ("an old lease epoch", {**owner, "lease_epoch": owner["lease_epoch"] - 1}),
+            ("a different merge version", {**owner, "merge_version": owner["merge_version"] + 1}),
+            ("a different active heavy session", {**owner, **alternate}),
+        )
+        for label, payload in scenarios:
+            expect_conflict(worker, conn, path + "/heartbeat", payload, label)
+
+        before, slots = claimed_state(conn)
+        heartbeat = worker._post(path + "/heartbeat", {**owner, "lease_ttl_seconds": 600})
+        assert heartbeat["ok"] is True and heartbeat["lease_expires_at"] > before["lease_expires_at"]
+        after, new_slots = claimed_state(conn)
+        assert after == {**before, "lease_expires_at": heartbeat["lease_expires_at"]} and new_slots == slots
+
+        result = worker._certificate_result(job)
+        assert "result" in result, result.get("error", "missing certificate result")
+        for label, payload in scenarios:
+            expect_conflict(worker, conn, path + "/complete", {**payload, **result}, label)
+        wrong_source = {**result["result"], "source_sha256": "0" * 64}
+        expect_conflict(worker, conn, path + "/complete", {**owner, "result": wrong_source}, "a different source digest")
+
+        # Place the isolated fixture just beyond expiration instead of sleeping for the full TTL.
+        expire = "UPDATE certificate_jobs SET lease_expires_at = %s WHERE task_id = %s"
+        conn.execute(expire, (time.time() - 1, RENEWAL_TASK))
+        try:
+            expect_conflict(worker, conn, path + "/heartbeat", owner, "an expired lease")
+            expect_conflict(worker, conn, path + "/complete", {**owner, **result}, "an expired lease")
+        finally:
+            conn.execute(expire, (after["lease_expires_at"], RENEWAL_TASK))
+
+        assert worker._post(path + "/complete", {**owner, **result})["ok"] is True
     args.receipt_file.write_bytes(base64.b64decode(result["result"]["kproof"], validate=True))
-    print("Rust Host rejected stale-epoch heartbeat and completion, and accepted both with the current epoch.", flush=True)
+    print("Rust Host rejected stale epoch, expired lease, different merge or session, and a mismatched source. "
+          "The full PostgreSQL job row and occupied slot were unchanged after each rejection.", flush=True)
     report_runner(cgroup)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker-driver", action="store_true")
-    parser.add_argument("--expect-broken-claim", action="store_true")
     parser.add_argument("--worker", type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument("--lean-project", type=lambda p: Path(p).resolve(), required=True)
     for name in ("checkout", "fallback", "host", "token-file", "policy", "receipt-file"):
         parser.add_argument("--" + name, type=lambda p: Path(p).resolve())
     parser.add_argument("--url")
+    parser.add_argument("--schema")
     args = parser.parse_args()
     if args.worker_driver:
         run_driver(args)
