@@ -94,7 +94,7 @@ jobs:
           python -I "$RUNNER_TEMP/worker/worker.pyz" --version
           python -m venv "$RUNNER_TEMP/python"
           "$RUNNER_TEMP/python/bin/python" -m pip install 'psycopg[binary]==3.3.10'
-      - name: Test real admission, lease ownership and stored certificate artifacts
+      - name: Measure Mathlib admission budgets and verify leases and stored certificates
         shell: bash
         run: |
           "$RUNNER_TEMP/python/bin/python" .github/pm274-acceptance/run.py \

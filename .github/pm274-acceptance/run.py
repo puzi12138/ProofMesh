@@ -119,7 +119,7 @@ def run_isolated(args):
     with tempfile.TemporaryDirectory(prefix="pm274-acceptance-") as temp, temporary_schema(dsn, prefix="pm274") as (_, schema):
         root = Path(temp)
         policy_path = root / "policy.json"
-        policy_path.write_text(json.dumps({"baseline": baseline, "probes": {"project": ["Std"]},
+        policy_path.write_text(json.dumps({"baseline": baseline, "probes": {"project": IMPORTS},
                                           "session_seconds": 1800}), encoding="utf8")
         token_path = root / "token"
         token_path.write_text(token + "\n", encoding="ascii")
@@ -171,11 +171,12 @@ def run_isolated(args):
                             (WORKER_ID, MEMBER_ID),
                         ).fetchone()
                         assert grant is not None and (grant[0], grant[1]) == ("heavy", policy.baseline_id), grant
-                        challenge = conn.execute(
-                            "SELECT count(*) FROM verifier_admission_challenges WHERE worker_id=? AND consumed_at IS NOT NULL",
+                        challenges = conn.execute(
+                            "SELECT probe FROM verifier_admission_challenges WHERE worker_id=? AND consumed_at IS NOT NULL",
                             (WORKER_ID,),
-                        ).fetchone()[0]
-                        assert challenge >= 1, "no real admission challenge was consumed"
+                        ).fetchall()
+                        assert challenges, "no real admission challenge was consumed"
+                        assert all(json.loads(row[0])["allowed_imports"] == IMPORTS for row in challenges), challenges
                         if not args.expect_broken_claim:
                             sent = receipt_file.read_bytes()
                             assert sent.startswith(b"KPRF\x01")
@@ -198,7 +199,7 @@ def run_isolated(args):
                             ).fetchone()[0]
                             assert slots == 0, f"expected the certificate slots back, got {slots}"
                             print("Both KProof artifacts are READY with matching digests. The second matches the Worker payload byte for byte.", flush=True)
-        print("Real heavy admission was issued via the legacy Python fallback after a consumed Lean challenge.", flush=True)
+        print("Real heavy admission was issued via the legacy Python fallback after a consumed Mathlib challenge.", flush=True)
 
 
 def expect_stale(worker, path, owner):
@@ -211,19 +212,93 @@ def expect_stale(worker, path, owner):
         raise AssertionError(f"Rust Host accepted an old epoch at {path}")
 
 
+def report_runner(cgroup):
+    meminfo = Path("/proc/meminfo").read_text().splitlines()
+    memory = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in meminfo
+              if line.startswith(("MemTotal:", "MemAvailable:"))}
+    limits = {}
+    if cgroup is not None:
+        for key in ("cpu.max", "memory.max", "memory.current", "memory.peak", "memory.events"):
+            path = cgroup / key
+            if path.is_file():
+                limits[key] = path.read_text().strip()
+    print("Runner memory (MiB), logical CPUs, and process cgroup evidence:",
+          json.dumps({"memory": memory, "cpu_count": os.cpu_count(), "cgroup": str(cgroup),
+                      "cgroup_files": limits}, sort_keys=True), flush=True)
+
+
+def report_compile(label, result, options):
+    evidence = dict(result.resource_limits or {})
+    evidence.pop("memory_pressure", None)
+    print(label, json.dumps({"ok": result.ok, "compiler_checked": result.compiler_checked,
+                            "lean_options": options, "lean_compile_ms": result.lean_compile_ms,
+                            "peak_rss_mib": result.peak_rss_mb, "resource_limits": evidence,
+                            "diagnostic": result.lean_error_digest}, sort_keys=True), flush=True)
+
+
+def run_budget_control(project):
+    from proofmesh.verifier import Verifier
+
+    verifier = Verifier("lean", project_dir=project, max_concurrency=1, l1_sandbox="none",
+                        unsafe_host_l1=True)
+    assert verifier.l1_memory_limit == "8g"
+    signature = "theorem proofMeshAdmission : True"
+    for module in ("Std", "Mathlib"):
+        result = verifier.verify(f"import {module}\n{signature} := by trivial\n", signature,
+                                 allow_sorry=True, allowed_imports=[module])
+        report_compile(f"Default L1 control (8g, import {module}):", result, verifier._lean_options())
+        if result.ok and result.compiler_checked:
+            continue
+        diagnostic = result.diagnostic.lower()
+        cgroup_kills = (result.resource_limits or {}).get("compile_cgroup_oom_kill", 0)
+        assert (module == "Mathlib" and "memory_exception" in diagnostic
+                and "excessive memory consumption" in diagnostic and not cgroup_kills), result.diagnostic
+
+
+def observe_admission(verifier):
+    observed = set()
+
+    def measure(check, *, l2=False):
+        def wrapped(source, signature, **kwargs):
+            result = check(source, signature, **kwargs)
+            stage = "L2 preflight" if l2 else ("L1 project" if kwargs.get("allow_sorry") else "L1 challenge")
+            report_compile(f"Mathlib admission {stage}:", result, verifier._lean_options(l2))
+            if result.ok and result.compiler_checked and source.splitlines()[0] == "import Mathlib":
+                observed.add(stage)
+            return result
+
+        return wrapped
+
+    verifier.verify = measure(verifier.verify)
+    verifier.preflight = measure(verifier.preflight, l2=True)
+    return observed
+
+
 def run_driver(args):
     sys.path.insert(0, str(args.worker))
+    from proofmesh.verifier import cgroup_v2_dir
     from proofmesh.worker import VerifierWorker
+
+    cgroup = cgroup_v2_dir()
+    report_runner(cgroup)
+    run_budget_control(args.lean_project)
 
     worker = VerifierWorker(
         args.url, token=args.token_file.read_text().strip(), worker_id=WORKER_ID,
         backend="lean", project_dir=args.lean_project, tier="heavy", admission=True,
         baseline_policy=args.policy, l1_sandbox="none", sandbox_external=True,
-        selfcheck_interval=0, l2_timeout=150, build=False,
+        l1_memory_limit="12g", max_concurrency=1, selfcheck_interval=0, l2_timeout=150, build=False,
     )
+    assert worker.verifier.l2_memory_limit == "12g"
+    print("Single-slot Worker budgets and certificate Lean options:",
+          json.dumps({"L1": worker.verifier.slot_limits(), "L2": worker.verifier.slot_limits(True),
+                      "certificate_lean_options": worker.verifier._lean_options(True)}, sort_keys=True), flush=True)
+    observed = observe_admission(worker.verifier)
     worker._heartbeat()
     grant, tier = worker._claim_session()
     assert tier == "heavy" and grant.get("session"), "missing heavy admission session"
+    assert observed == {"L1 challenge", "L1 project", "L2 preflight"}, observed
+    print("The Worker obtained heavy admission after the Mathlib challenge, project probe, L2 preflight and KProof probe.", flush=True)
     if args.expect_broken_claim:
         claimed = worker._post("certificates/claim", {"worker_id": WORKER_ID, **grant})["job"]
         assert isinstance(claimed, dict) and claimed["task_id"] == PRIMARY_TASK
@@ -251,6 +326,7 @@ def run_driver(args):
     assert worker._post(path + "/complete", {**owner, **result})["ok"] is True
     args.receipt_file.write_bytes(base64.b64decode(result["result"]["kproof"], validate=True))
     print("Rust Host rejected stale-epoch heartbeat and completion, and accepted both with the current epoch.", flush=True)
+    report_runner(cgroup)
 
 
 def main():
