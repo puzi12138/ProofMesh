@@ -1,38 +1,29 @@
-name: ProofMesh 274 real certificate and lease acceptance
+name: ProofMesh Lean memory classification black box
 on:
   push:
-    branches: [verify/pm274-cert-http-lean436]
+    branches: [verify/pm274-lean-memory-classification]
 
 permissions:
   contents: read
 
 jobs:
-  certificate:
+  compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 24
-    services:
-      postgres:
-        image: postgres:16.16
-        env:
-          POSTGRES_USER: proofmesh
-          POSTGRES_PASSWORD: proofmesh
-          POSTGRES_DB: proofmesh
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd=pg_isready
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 15
-    env:
-      PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
+    timeout-minutes: 15
     steps:
-      - name: Check out ProofMesh verification branch
+      - name: Check out the isolated fork harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check out the exact product parent and patch
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: puzi12138/ProofMesh
-          fetch-depth: 0
+          ref: 8fb3a7e866f46a1432b3e76d683730a92ebcd6de
+          path: comparison-source
+          fetch-depth: 2
           persist-credentials: false
-      - name: Check out the pinned public Goldbach checker and library roots
+      - name: Check out the same pinned Lean project and library manifest
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: CGandGameEngineLearner/goldbach-proofs
@@ -42,19 +33,9 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /LICENSE
-            /lean/CheckLemma.lean
             /lean/lakefile.toml
             /lean/lake-manifest.json
             /lean/lean-toolchain
-            /lean/ResearchSupport/Defs.lean
-            /lean/ResearchSupport/Defs/
-      - name: Check out the last Python Host for the unchanged admission fallback
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          repository: ProofMesh-org/ProofMesh
-          ref: d5cd8cf6d7ba554a85d2e77cdfd0425d8bea4862
-          path: python-fallback
-          persist-credentials: false
       - name: Install the pinned Lean toolchain in runner scratch space
         shell: bash
         run: |
@@ -71,34 +52,36 @@ jobs:
           echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/lean/bin/lean" --version
           df -h "$RUNNER_TEMP"
-      - name: Restore actual pinned Mathlib and build the unmodified checker
+      - name: Restore actual pinned Mathlib
         shell: bash
         working-directory: pinned-goldbach/lean
         env:
           MATHLIB_CACHE_DIR: ${{ runner.temp }}/mathlib-cache
         run: |
-          printf '%s  %s\n' 0ee6196a9a7fb6b7cab916cbbde6b67d37c3a84217923320e08363c43298081b CheckLemma.lean | sha256sum -c -
           timeout --kill-after=10s 8m lake exe cache get --cache-from=master Mathlib
           test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
-          lake build ResearchSupport.Defs checklemma
           lake env lean --version
           df -h "$RUNNER_TEMP"
-      - name: Build the combined Rust Host and release Worker
+      - name: Build and checksum the two exact Worker zipapps
+        shell: bash
+        working-directory: comparison-source
+        run: |
+          test "$(git rev-parse HEAD)" = 8fb3a7e866f46a1432b3e76d683730a92ebcd6de
+          test "$(git rev-parse HEAD^)" = a0bf9f228a1a213a6fa435327b18df18db33a840
+          git worktree add --detach "$RUNNER_TEMP/comparison-base" a0bf9f228a1a213a6fa435327b18df18db33a840
+          python scripts/build_worker.py --out "$RUNNER_TEMP/candidate" > "$RUNNER_TEMP/candidate-build.json"
+          (cd "$RUNNER_TEMP/comparison-base" && python scripts/build_worker.py --out "$RUNNER_TEMP/baseline" > "$RUNNER_TEMP/baseline-build.json")
+          for part in baseline candidate; do
+            cd "$RUNNER_TEMP/$part"
+            printf '%s  worker.pyz\n' "$(tr -d '\r\n' < worker.pyz.sha256)" | sha256sum -c -
+            test "$(python -I worker.pyz --version)" = 0.1.0
+            python -c 'import json; from pathlib import Path; d = json.loads(Path("worker-bundle.json").read_text()); print("Worker zipapp:", d["engine_commit"], d["files"]["worker.pyz"]["sha256"])'
+          done
+      - name: Run both verifier implementations against real Linux Lake and Lean
         shell: bash
         run: |
-          git merge-base --is-ancestor d0ec64d9ae1ede0df72598b36dcead30a5bebd1f HEAD
-          git diff --exit-code d0ec64d9ae1ede0df72598b36dcead30a5bebd1f HEAD -- rust proofmesh scripts
-          rustup toolchain install 1.89.0 --profile minimal
-          cargo +1.89.0 build --locked --manifest-path rust/Cargo.toml -p pm-host
-          python scripts/build_worker.py --out "$RUNNER_TEMP/worker" > "$RUNNER_TEMP/worker-manifest.log"
-          python -I "$RUNNER_TEMP/worker/worker.pyz" --version
-          python -m venv "$RUNNER_TEMP/python"
-          "$RUNNER_TEMP/python/bin/python" -m pip install 'psycopg[binary]==3.3.10'
-      - name: Measure Mathlib admission budgets and verify leases and stored certificates
-        shell: bash
-        run: |
-          "$RUNNER_TEMP/python/bin/python" .github/pm274-acceptance/run.py \
-            --checkout "$PWD" --fallback "$PWD/python-fallback" \
-            --host "$PWD/rust/target/debug/pm-host" \
-            --worker "$RUNNER_TEMP/worker/worker.pyz" \
-            --lean-project "$PWD/pinned-goldbach/lean"
+          ulimit -c 0
+          python -I .github/pm274-acceptance/classify-memory.py \
+            "$RUNNER_TEMP/baseline/worker.pyz" "$PWD/pinned-goldbach/lean" baseline a0bf9f228a1a213a6fa435327b18df18db33a840
+          python -I .github/pm274-acceptance/classify-memory.py \
+            "$RUNNER_TEMP/candidate/worker.pyz" "$PWD/pinned-goldbach/lean" patch 8fb3a7e866f46a1432b3e76d683730a92ebcd6de
