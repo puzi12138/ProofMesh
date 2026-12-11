@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
@@ -150,14 +152,19 @@ def run_isolated(args):
                     "PROOFMESH_FALLBACK_UPSTREAM": f"http://127.0.0.1:{fallback_port}",
                     "PROOFMESH_TOKENS_FILE": str(roster),
                 }
+                receipt_file = root / "worker-sent.kproof"
                 with host_process([str(args.host)], args.checkout, rust_env, rust_port, root / "rust.log"):
                     driver = [sys.executable, "-I", __file__, "--worker-driver",
                               "--worker", str(args.worker), "--lean-project", str(args.lean_project),
                               "--url", f"http://127.0.0.1:{rust_port}", "--token-file", str(token_path),
-                              "--policy", str(policy_path)]
+                              "--policy", str(policy_path), "--receipt-file", str(receipt_file)]
                     if args.expect_broken_claim:
                         driver.append("--expect-broken-claim")
                     subprocess.run(driver, cwd=args.checkout, env=env, check=True, timeout=540)
+                    rust_log = (root / "rust.log").read_text(encoding="utf8")
+                    rust_log = re.sub(r"\x1b\[[0-9;]*m", "", rust_log)
+                    routes = re.search(r"\broutes=(\[[^\n]*?\])", rust_log)
+                    assert routes and set(json.loads(routes[1])) == {"runtime", "verifiers"}, rust_log
                     with db.transaction(write=False) as conn:
                         grant = conn.execute(
                             "SELECT tier, baseline_id FROM verifier_admissions WHERE worker_id=? AND member_id=?",
@@ -170,6 +177,8 @@ def run_isolated(args):
                         ).fetchone()[0]
                         assert challenge >= 1, "no real admission challenge was consumed"
                         if not args.expect_broken_claim:
+                            sent = receipt_file.read_bytes()
+                            assert sent.startswith(b"KPRF\x01")
                             for task_id in task_ids:
                                 row = conn.execute(
                                     "SELECT status, artifact, artifact_sha256, dependency_json, lease_epoch "
@@ -181,13 +190,14 @@ def run_isolated(args):
                                 assert certificate.startswith(b"KPRF\x01") and len(certificate) > 5
                                 assert sha(certificate) == row[2]
                                 assert isinstance(json.loads(row[3]), list)
+                                if task_id == RENEWAL_TASK:
+                                    assert certificate == sent, "PostgreSQL bytes differ from the Worker completion payload"
                             slots = conn.execute(
                                 "SELECT active_jobs FROM verifier_workers WHERE worker_id=?",
                                 (WORKER_ID,),
                             ).fetchone()[0]
                             assert slots == 0, f"expected the certificate slots back, got {slots}"
-                            print("Two real KProof artifacts are READY in PostgreSQL; both stored digests match.", flush=True)
-                assert "routes=" in (root / "rust.log").read_text(encoding="utf8")
+                            print("Both KProof artifacts are READY with matching digests. The second matches the Worker payload byte for byte.", flush=True)
         print("Real heavy admission was issued via the legacy Python fallback after a consumed Lean challenge.", flush=True)
 
 
@@ -224,7 +234,7 @@ def run_driver(args):
         return
 
     assert worker.run_once(), "the packaged Worker did not complete the True task"
-    print("Packaged Worker successfully ran its normal certificate claim → export → complete path.", flush=True)
+    print("The packaged Worker sent a result through its normal run_once claim and completion path.", flush=True)
     worker._heartbeat()
     job = worker._post("certificates/claim", {"worker_id": WORKER_ID, **grant})["job"]
     assert isinstance(job, dict) and job["task_id"] == RENEWAL_TASK
@@ -239,6 +249,7 @@ def run_driver(args):
     assert "result" in result, result.get("error", "missing certificate result")
     expect_stale(worker, path + "/complete", {**stale, **result})
     assert worker._post(path + "/complete", {**owner, **result})["ok"] is True
+    args.receipt_file.write_bytes(base64.b64decode(result["result"]["kproof"], validate=True))
     print("Rust Host rejected stale-epoch heartbeat and completion, and accepted both with the current epoch.", flush=True)
 
 
@@ -248,7 +259,7 @@ def main():
     parser.add_argument("--expect-broken-claim", action="store_true")
     parser.add_argument("--worker", type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument("--lean-project", type=lambda p: Path(p).resolve(), required=True)
-    for name in ("checkout", "fallback", "host", "token-file", "policy"):
+    for name in ("checkout", "fallback", "host", "token-file", "policy", "receipt-file"):
         parser.add_argument("--" + name, type=lambda p: Path(p).resolve())
     parser.add_argument("--url")
     args = parser.parse_args()
