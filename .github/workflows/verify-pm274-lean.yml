@@ -19,7 +19,7 @@ jobs:
           POSTGRES_DB: proofmesh
         ports: ['5432:5432']
         options: >-
-          --health-cmd 'pg_isready -U proofmesh -d proofmesh'
+          --health-cmd=pg_isready
           --health-interval 2s
           --health-timeout 3s
           --health-retries 15
@@ -84,7 +84,8 @@ jobs:
       - name: Build the combined Rust Host and release Worker
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = 6219d84b2858b84d1194ff2de74dfd129ad915ed
+          git merge-base --is-ancestor 6219d84b2858b84d1194ff2de74dfd129ad915ed HEAD
+          git diff --exit-code 6219d84b2858b84d1194ff2de74dfd129ad915ed HEAD -- rust proofmesh scripts
           rustup toolchain install 1.89.0 --profile minimal
           cargo +1.89.0 build --locked --manifest-path rust/Cargo.toml -p pm-host
           python scripts/build_worker.py --out "$RUNNER_TEMP/worker" > "$RUNNER_TEMP/worker-manifest.log"
