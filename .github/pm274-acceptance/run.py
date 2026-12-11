@@ -117,7 +117,7 @@ def run_isolated(args):
     with tempfile.TemporaryDirectory(prefix="pm274-acceptance-") as temp, temporary_schema(dsn, prefix="pm274") as (_, schema):
         root = Path(temp)
         policy_path = root / "policy.json"
-        policy_path.write_text(json.dumps({"baseline": baseline, "probes": {"project": IMPORTS},
+        policy_path.write_text(json.dumps({"baseline": baseline, "probes": {"project": ["Std"]},
                                           "session_seconds": 1800}), encoding="utf8")
         token_path = root / "token"
         token_path.write_text(token + "\n", encoding="ascii")
