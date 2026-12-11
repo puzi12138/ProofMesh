@@ -29,6 +29,8 @@ jobs:
       - name: Check out ProofMesh verification branch
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          repository: puzi12138/ProofMesh
+          fetch-depth: 0
           persist-credentials: false
       - name: Check out the pinned public Goldbach checker and library roots
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -84,8 +86,8 @@ jobs:
       - name: Build the combined Rust Host and release Worker
         shell: bash
         run: |
-          git merge-base --is-ancestor 6219d84b2858b84d1194ff2de74dfd129ad915ed HEAD
-          git diff --exit-code 6219d84b2858b84d1194ff2de74dfd129ad915ed HEAD -- rust proofmesh scripts
+          git merge-base --is-ancestor d0ec64d9ae1ede0df72598b36dcead30a5bebd1f HEAD
+          git diff --exit-code d0ec64d9ae1ede0df72598b36dcead30a5bebd1f HEAD -- rust proofmesh scripts
           rustup toolchain install 1.89.0 --profile minimal
           cargo +1.89.0 build --locked --manifest-path rust/Cargo.toml -p pm-host
           python scripts/build_worker.py --out "$RUNNER_TEMP/worker" > "$RUNNER_TEMP/worker-manifest.log"

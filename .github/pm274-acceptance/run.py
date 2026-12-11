@@ -127,7 +127,7 @@ def run_isolated(args):
         roster.chmod(0o600)
         fallback_port = free_port()
         fallback_command = [
-            sys.executable, "-m", "proofmesh", "serve", "--host", "127.0.0.1",
+            sys.executable, "-m", "proofmesh.cli", "serve", "--host", "127.0.0.1",
             "--port", str(fallback_port), "--db-schema", schema, "--state-dir", str(root),
             "--verifier-mode", "remote", "--verifier-backend", "lean", "--remote-l2",
             "--verifier-admission-policy", str(policy_path), "--tokens-file", str(roster),
