@@ -1,0 +1,110 @@
+name: ProofMesh #274 pinned Lean checker
+on:
+  push:
+    branches: [verify/pm274-checklemma-lean436]
+
+permissions:
+  contents: read
+
+jobs:
+  certificate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - name: Check out ProofMesh verification branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check out the pinned public Goldbach checker and library roots
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: CGandGameEngineLearner/goldbach-proofs
+          ref: bd96a7ac3b133293ecc9a40451e1360cd34670b3
+          path: pinned-goldbach
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /LICENSE
+            /lean/CheckLemma.lean
+            /lean/lakefile.toml
+            /lean/lake-manifest.json
+            /lean/lean-toolchain
+            /lean/ResearchSupport/Defs.lean
+            /lean/ResearchSupport/Defs/
+      - name: Install the pinned Lean toolchain in runner scratch space
+        shell: bash
+        run: |
+          git -C pinned-goldbach rev-parse HEAD
+          test "$(cat pinned-goldbach/lean/lean-toolchain)" = leanprover/lean4:v4.36.0
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --max-time 240 \
+            https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst \
+            -o lean.tar.zst
+          printf '%s  %s\n' 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb lean.tar.zst | sha256sum -c -
+          mkdir lean
+          tar --zstd -xf lean.tar.zst --strip-components=1 -C lean
+          rm lean.tar.zst
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/lean/bin/lean" --version
+          df -h "$RUNNER_TEMP"
+      - name: Restore actual pinned Mathlib and build the unmodified checker
+        shell: bash
+        working-directory: pinned-goldbach/lean
+        env:
+          MATHLIB_CACHE_DIR: ${{ runner.temp }}/mathlib-cache
+        run: |
+          printf '%s  %s\n' 0ee6196a9a7fb6b7cab916cbbde6b67d37c3a84217923320e08363c43298081b CheckLemma.lean | sha256sum -c -
+          timeout --kill-after=10s 8m lake exe cache get --cache-from=master Mathlib
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+          lake build ResearchSupport.Defs checklemma
+          lake env lean --version
+          df -h "$RUNNER_TEMP"
+      - name: Exercise the packaged certificate exporter and checker
+        shell: bash
+        run: |
+          python scripts/build_worker.py --out "$RUNNER_TEMP/worker" > "$RUNNER_TEMP/worker-manifest.log"
+          python -I "$RUNNER_TEMP/worker/worker.pyz" --version
+          python -I - "$RUNNER_TEMP/worker/worker.pyz" "$PWD/pinned-goldbach/lean" <<'PY'
+          import base64
+          import hashlib
+          import sys
+
+          zipapp, project = sys.argv[1:]
+          sys.path.insert(0, zipapp)
+
+          from proofmesh.goldbach_contract import KPROOF_MAGIC
+          from proofmesh.worker import VerifierWorker
+
+          worker = VerifierWorker(
+              "http://127.0.0.1:9",
+              backend="lean",
+              project_dir=project,
+              tier="heavy",
+              l1_sandbox="none",
+              sandbox_external=True,
+              selfcheck_interval=0,
+              l2_timeout=120,
+          )
+          module = "Conjectures.Demo.ProofMeshWorkerAcceptance"
+          source = f"import Mathlib\n\ntheorem {module} : True := by trivial\n"
+          fixture = {
+              "source": source,
+              "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+              "module": module,
+              "statement": "True",
+              "allowed_imports": ["Mathlib"],
+          }
+          accepted = worker._certificate_result(fixture)
+          assert "result" in accepted, accepted.get("error", "missing result")
+          receipt = accepted["result"]
+          raw = base64.b64decode(receipt["kproof"], validate=True)
+          assert raw.startswith(KPROOF_MAGIC) and len(raw) > len(KPROOF_MAGIC)
+          assert receipt["source_sha256"] == fixture["source_sha256"]
+          assert receipt["kproof_sha256"] == hashlib.sha256(raw).hexdigest()
+          print("Packaged Worker compiled, exported and kernel-checked the Lean True fixture.")
+
+          refused = worker._certificate_result({**fixture, "statement": "False"})
+          diagnostic = refused.get("error", "")
+          assert "REJECTED" in diagnostic, diagnostic or "mismatched statement was accepted"
+          print("Unmodified checker rejected the mismatched frozen statement.")
+          PY
