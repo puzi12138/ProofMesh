@@ -4,9 +4,12 @@
 //! admission verification, `SKIP LOCKED` job/certificate/build claim & writeback,
 //! fault attribution, and cooldown transitions solely via `pm-data` traits.
 
+mod certificate;
 pub mod classification;
 pub mod health;
 pub mod validation;
+
+pub use certificate::decode_certificate_artifact;
 
 use crate::verifier::{
     classification::classify_verify_result,
@@ -565,6 +568,23 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {} is not registered", req.worker_id))
             })?;
         check_worker_ownership(caller, &worker)?;
+        let grant = self
+            .repo
+            .get_active_admission(&req.admission_token_hash, req.now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Forbidden("certificate admission expired or unknown".into())
+            })?;
+        if grant.tier != "heavy"
+            || grant.worker_id != worker.worker_id
+            || worker.member_id.as_deref() != Some(grant.member_id.as_str())
+            || caller.member_id.as_deref() != Some(grant.member_id.as_str())
+        {
+            return Err(DomainError::Forbidden(
+                "heavy admission grant does not match worker".into(),
+            ));
+        }
         self.repo
             .complete_certificate_job(req)
             .await

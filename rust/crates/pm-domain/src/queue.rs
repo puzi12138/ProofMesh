@@ -101,17 +101,36 @@ pub struct ClaimedCertificateJob {
     pub attempts: i32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompleteCertificateJobRequest {
     pub task_id: String,
     pub worker_id: String,
     pub lease_epoch: i32,
-    pub ok: bool,
-    pub diagnostic: Option<String>,
-    pub artifact: Option<Vec<u8>>,
-    pub artifact_sha256: Option<String>,
-    pub dependency_json: Option<String>,
+    pub merge_version: i32,
+    pub admission_token_hash: String,
+    pub outcome: CertificateJobOutcome,
     pub now: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CertificateJobOutcome {
+    Ready(CertificateArtifact),
+    Failed(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertificateArtifact {
+    pub source_sha256: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+    pub dependencies: Vec<CertificateDependency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateDependency {
+    pub module: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

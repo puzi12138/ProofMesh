@@ -94,6 +94,7 @@ pub struct MockCertificateJob {
     pub attempts: i32,
     pub lease_expires_at: Option<f64>,
     pub diagnostic: Option<String>,
+    pub artifact: Option<pm_domain::CertificateArtifact>,
 }
 
 impl Default for MockCertificateJob {
@@ -121,6 +122,7 @@ impl Default for MockCertificateJob {
             attempts: 0,
             lease_expires_at: None,
             diagnostic: None,
+            artifact: None,
         }
     }
 }
@@ -474,18 +476,28 @@ impl VerifierQueueRepository for MockQueueRepo {
                     c.task_id == req.task_id
                         && c.status == "CLAIMED"
                         && c.worker_id.as_deref() == Some(req.worker_id.as_str())
+                        && c.merge_version == req.merge_version
                         && c.lease_epoch == req.lease_epoch
                         && c.lease_expires_at.is_some_and(|exp| exp > req.now)
+                        && c.worker_admission.as_deref() == Some(req.admission_token_hash.as_str())
                 })
                 .ok_or_else(|| stale_lease("certificate job"))?;
             let old_worker = s.certificate_jobs[idx].worker_id.clone();
             let cert = &mut s.certificate_jobs[idx];
-            if req.ok {
-                cert.status = "READY".into();
-                cert.diagnostic = None;
-            } else {
-                cert.status = "FAILED".into();
-                cert.diagnostic = req.diagnostic.clone();
+            match &req.outcome {
+                pm_domain::CertificateJobOutcome::Ready(artifact) => {
+                    if artifact.source_sha256 != cert.source_sha256 {
+                        return Err(stale_lease("certificate job"));
+                    }
+                    cert.status = "READY".into();
+                    cert.diagnostic = None;
+                    cert.artifact = Some(artifact.clone());
+                }
+                pm_domain::CertificateJobOutcome::Failed(diagnostic) => {
+                    cert.status = "FAILED".into();
+                    cert.diagnostic = diagnostic.clone();
+                    cert.artifact = None;
+                }
             }
             s.dec_worker_slot(old_worker.as_deref());
             s.emitted_events

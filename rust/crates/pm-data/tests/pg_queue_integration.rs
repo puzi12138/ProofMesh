@@ -396,19 +396,154 @@ async fn exercise_pg_phase2(dsn: &str, schema: &str) {
             .unwrap();
     assert_eq!(w0_active, 2);
 
-    repo.complete_certificate_job(&CompleteCertificateJobRequest {
+    // Use one pinned merged source and a synthetic artifact with non-UTF-8
+    // bytes to verify the database preserves the worker's exact result.
+    let source = "toy source";
+    let source_sha256 = "e8f9967f4cb7b1b19f35312aeec5923cd37b6250af5fc148a2e110ddc3314be3";
+    let artifact = b"KPRF\x01\x00\xff\x80test";
+    let artifact_sha256 = "ce9fcb3142ecb21459686b73065c2e80bd63c0c892bcbf2df2212874ab709ced";
+    let dependencies = [CertificateDependency {
+        module: "Demo.Dependency".into(),
+        sha256: "a".repeat(64),
+    }];
+    sqlx::query("UPDATE tasks SET merged_source = $1, merge_version = $2 WHERE task_id = $3")
+        .bind(source)
+        .bind(cert.merge_version)
+        .bind(&cert.task_id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE certificate_jobs SET source_sha256 = $1 WHERE task_id = $2")
+        .bind(source_sha256)
+        .bind(&cert.task_id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    let completion = CompleteCertificateJobRequest {
         task_id: cert.task_id,
         worker_id: "worker-0".into(),
         lease_epoch: cert.lease_epoch,
-        ok: true,
-        diagnostic: None,
-        artifact: Some(b"kproof".to_vec()),
-        artifact_sha256: Some("ksha".into()),
-        dependency_json: Some("[]".into()),
+        merge_version: cert.merge_version,
+        admission_token_hash: "adm_ok".into(),
+        outcome: CertificateJobOutcome::Ready(CertificateArtifact {
+            source_sha256: source_sha256.into(),
+            sha256: artifact_sha256.into(),
+            bytes: artifact.to_vec(),
+            dependencies: dependencies.to_vec(),
+        }),
         now: 310.0,
-    })
+    };
+    for invalid in [
+        CompleteCertificateJobRequest {
+            lease_epoch: completion.lease_epoch - 1,
+            ..completion.clone()
+        },
+        CompleteCertificateJobRequest {
+            now: cert.lease_expires_at,
+            ..completion.clone()
+        },
+        CompleteCertificateJobRequest {
+            merge_version: completion.merge_version + 1,
+            ..completion.clone()
+        },
+        CompleteCertificateJobRequest {
+            admission_token_hash: String::new(),
+            ..completion.clone()
+        },
+        CompleteCertificateJobRequest {
+            admission_token_hash: "other-admission".into(),
+            ..completion.clone()
+        },
+    ] {
+        assert!(matches!(
+            repo.complete_certificate_job(&invalid).await,
+            Err(DataError::Conflict(_))
+        ));
+    }
+
+    // A lease valid at request arrival can expire while completing waits on
+    // another transaction. Holding the certificate row makes this reproducible.
+    let mut held = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT task_id FROM certificate_jobs WHERE task_id = $1 FOR UPDATE")
+        .bind(&completion.task_id)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let wait_request = CompleteCertificateJobRequest {
+        now: cert.lease_expires_at - 0.1,
+        ..completion.clone()
+    };
+    let (late, ()) = tokio::join!(biased;
+        repo.complete_certificate_job(&wait_request),
+        async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            held.rollback().await.unwrap();
+        },
+    );
+    assert!(matches!(late, Err(DataError::Conflict(_))));
+
+    sqlx::query("UPDATE verifier_admissions SET expires_at = 309.0 WHERE token_hash = 'adm_ok'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.complete_certificate_job(&completion).await,
+        Err(DataError::Conflict(_))
+    ));
+    sqlx::query("UPDATE verifier_admissions SET expires_at = 900.0 WHERE token_hash = 'adm_ok'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    // An unchanged epoch and matching request digest are insufficient if the
+    // task was replanned or its source differs from the queued source.
+    sqlx::query("UPDATE tasks SET merged_source = 'changed' WHERE task_id = $1")
+        .bind(&completion.task_id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.complete_certificate_job(&completion).await,
+        Err(DataError::Conflict(_))
+    ));
+    sqlx::query("UPDATE tasks SET merged_source = $1 WHERE task_id = $2")
+        .bind(source)
+        .bind(&completion.task_id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let pending: (String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT status, artifact FROM certificate_jobs WHERE task_id = $1")
+            .bind(&completion.task_id)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(pending, ("CLAIMED".to_string(), None));
+
+    repo.complete_certificate_job(&completion).await.unwrap();
+    let persisted: (String, i32, String, Vec<u8>, String, String) = sqlx::query_as(
+        "SELECT status, merge_version, source_sha256, artifact, artifact_sha256, dependency_json
+         FROM certificate_jobs WHERE task_id = $1",
+    )
+    .bind(&completion.task_id)
+    .fetch_one(pool.pool())
     .await
     .unwrap();
+    assert_eq!(persisted.0, "READY");
+    assert_eq!(persisted.1, completion.merge_version);
+    assert_eq!(persisted.2, source_sha256);
+    assert_eq!(persisted.3, artifact);
+    assert_eq!(persisted.4, artifact_sha256);
+    assert_eq!(
+        serde_json::from_str::<Vec<CertificateDependency>>(&persisted.5).unwrap(),
+        dependencies
+    );
+    assert!(matches!(
+        repo.complete_certificate_job(&completion).await,
+        Err(DataError::Conflict(_))
+    ));
+
     repo.complete_module_build_job(&CompleteModuleBuildJobRequest {
         build_key: build.build_key,
         worker_id: "worker-0".into(),
