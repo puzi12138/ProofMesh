@@ -446,7 +446,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         Ok(classified)
     }
 
-    /// Claim the next certificate job; requires trusted verifier or active `advanced` admission grant.
+    /// Claim the next certificate job using an active `heavy` admission grant.
     pub async fn claim_certificate_job(
         &self,
         caller: &WorkerCaller,
