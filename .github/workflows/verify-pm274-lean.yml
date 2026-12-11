@@ -1,4 +1,4 @@
-name: ProofMesh #274 pinned Lean checker
+name: ProofMesh 274 pinned Lean native and container comparison
 on:
   push:
     branches: [verify/pm274-checklemma-lean436]
@@ -108,3 +108,61 @@ jobs:
           assert "REJECTED" in diagnostic, diagnostic or "mismatched statement was accepted"
           print("Unmodified checker rejected the mismatched frozen statement.")
           PY
+      - name: Compare the same certificate natively and in an offline container
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/compare-pm274.py" <<'PY'
+          import base64
+          import hashlib
+          import sys
+
+          sys.path.insert(0, sys.argv[1])
+          from proofmesh.goldbach_contract import KPROOF_MAGIC
+          from proofmesh.worker import VerifierWorker
+
+          worker = VerifierWorker(
+              "http://127.0.0.1:9",
+              backend="lean",
+              project_dir=sys.argv[2],
+              tier="heavy",
+              l1_sandbox="none",
+              sandbox_external=True,
+              selfcheck_interval=0,
+              l2_timeout=150,
+          )
+          module = "Conjectures.Demo.ProofMeshWorkerAcceptance"
+          source = f"import Mathlib\n\ntheorem {module} : True := by trivial\n"
+          output = worker._certificate_result({
+              "source": source,
+              "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+              "module": module,
+              "statement": "True",
+              "allowed_imports": ["Mathlib"],
+          })
+          assert "result" in output, output.get("error", "missing result")
+          receipt = output["result"]
+          kproof = base64.b64decode(receipt["kproof"], validate=True)
+          assert kproof.startswith(KPROOF_MAGIC) and len(kproof) > len(KPROOF_MAGIC)
+          actual = hashlib.sha256(kproof).hexdigest()
+          assert actual == receipt["kproof_sha256"]
+          print(actual)
+          PY
+          project="$PWD/pinned-goldbach/lean"
+          host_digest="$(python -I "$RUNNER_TEMP/compare-pm274.py" "$RUNNER_TEMP/worker/worker.pyz" "$project")"
+          mkdir "$RUNNER_TEMP/container-context"
+          cat > "$RUNNER_TEMP/container-context/Dockerfile" <<'DOCKER'
+          FROM docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          RUN apt-get update -qq && apt-get install --no-install-recommends -y python3 git libgmp10
+          DOCKER
+          docker build --tag pm274-toy-check:local "$RUNNER_TEMP/container-context"
+          container_digest="$(docker run --rm --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:exec,size=512m,mode=1777 --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp --env "PATH=$RUNNER_TEMP/lean/bin:/usr/bin:/bin" \
+            --volume "$RUNNER_TEMP/lean:$RUNNER_TEMP/lean:ro" \
+            --volume "$project:$project:ro" \
+            --volume "$RUNNER_TEMP/worker:/release:ro" \
+            --volume "$RUNNER_TEMP/compare-pm274.py:/compare-pm274.py:ro" \
+            pm274-toy-check:local python3 -I /compare-pm274.py /release/worker.pyz "$project")"
+          [[ "$host_digest" =~ ^[0-9a-f]{64}$ && "$container_digest" = "$host_digest" ]]
+          echo "Native and offline-container runs exported and checked byte-identical KProofs for the same True fixture."
