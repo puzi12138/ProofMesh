@@ -53,6 +53,67 @@ fn heartbeat_req(worker_id: &str, version: &str, caps: &str) -> WorkerHeartbeatI
 }
 
 #[tokio::test]
+async fn certificate_completion_requires_the_members_own_heavy_session() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let owner = trusted_caller("alice");
+    let now = 1_000.0;
+    svc.record_heartbeat(
+        &owner,
+        &heartbeat_req("w-alice", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+    repo.seed_workers(|state| {
+        state.admissions.insert(
+            "lease-grant".into(),
+            WorkerAdmissionGrant {
+                token_hash: "lease-grant".into(),
+                member_id: "alice".into(),
+                worker_id: "w-alice".into(),
+                tier: "heavy".into(),
+                baseline_id: "fixture".into(),
+                expires_at: now + 60.0,
+            },
+        );
+    });
+    repo.seed_queue(|queue| {
+        queue.certificate_jobs.push(MockCertificateJob {
+            task_id: "fixture".into(),
+            status: "CLAIMED".into(),
+            worker_id: Some("w-alice".into()),
+            worker_admission: Some("lease-grant".into()),
+            lease_epoch: 2,
+            lease_expires_at: Some(now + 90.0),
+            ..Default::default()
+        });
+    });
+    let req = CompleteCertificateJobRequest {
+        task_id: "fixture".into(),
+        worker_id: "w-alice".into(),
+        lease_epoch: 2,
+        merge_version: 1,
+        admission_token_hash: "lease-grant".into(),
+        outcome: CertificateJobOutcome::Failed(Some("example failure".into())),
+        now,
+    };
+    assert!(matches!(
+        svc.complete_certificate_job(&admin_caller(), &req).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    let expired = CompleteCertificateJobRequest {
+        now: now + 61.0,
+        ..req.clone()
+    };
+    assert!(matches!(
+        svc.complete_certificate_job(&owner, &expired).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    svc.complete_certificate_job(&owner, &req).await.unwrap();
+}
+
+#[tokio::test]
 async fn heartbeat_validates_roles_protocol_version_and_sanitizes_capabilities() {
     let repo = MockVerifierRepo::new();
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());

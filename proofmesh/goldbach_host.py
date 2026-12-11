@@ -15,6 +15,7 @@ from enum import Enum
 from urllib.error import HTTPError, URLError
 
 from . import goldbach_policy
+from .goldbach_contract import KPROOF_MAGIC, MAX_KPROOF_BYTES
 from .goldbach_runtime import CATALOGUE_PAUSE_TAG, GITHUB_LOGIN
 from .goldbach_runtime import GOLDBACH_GAP_ID as GAP
 from .local_config import StaleSetting
@@ -1096,24 +1097,36 @@ def gateway_snapshot(settings, task_id=None, *, submit_format=None):
                 GROUP BY t.task_id ORDER BY (t.merged_source IS NOT NULL) DESC,t.task_id"""
             )
             return {**result, "candidates": [row[0] for row in rows]}
+        # This path looks up one task and one certificate by primary key. Use
+        # the same verified artifact once for readiness and source visibility.
         task = conn.execute(
-            """SELECT t.task_id,t.backend,t.frozen_statement,t.shared_prelude,t.module_name,t.imports,
-                t.merge_version,t.status,t.dispatch_enabled,t.tags,n.node_id AS root,
-                EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
-                       AND p.status IN ('DECOMPOSED','VERIFIED') AND
-                       (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
-                        WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
-                EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
-                       AND c.merge_version=t.merge_version) AS certificate_ready,
-                CASE WHEN t.backend='lean' AND ((t.status='PREFLIGHT_PASSED' AND
+            """WITH snapshot AS MATERIALIZED (
+                SELECT t.task_id,t.backend,t.frozen_statement,t.shared_prelude,t.module_name,t.imports,
+                    t.merge_version,t.status,t.dispatch_enabled,t.tags,t.merged_source,n.node_id AS root,
+                    EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
+                           AND p.status IN ('DECOMPOSED','VERIFIED') AND
+                           (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
+                            WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
+                    EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
+                           AND c.merge_version=t.merge_version
+                           AND t.merged_source<>''
+                           AND c.source_sha256=encode(sha256(convert_to(t.merged_source,'UTF8')),'hex')
+                           AND c.dependency_json IS JSON ARRAY
+                           AND CASE WHEN octet_length(c.artifact) BETWEEN ? AND ?
+                                    AND substring(c.artifact from 1 for ?)=?
+                               THEN c.artifact_sha256=encode(sha256(c.artifact),'hex')
+                               ELSE FALSE END) AS certificate_ready,
+                    (t.status='PREFLIGHT_PASSED' AND
                        (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
-                        WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1))
-                       OR EXISTS(
-                       SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
-                       AND c.merge_version=t.merge_version)) THEN t.merged_source END AS source
+                        WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1)) AS preflight_ready
                 FROM tasks t JOIN nodes n ON n.task_id=t.task_id AND n.parent_node_id IS NULL
-                WHERE t.task_id=?""",
-            (task_id,),
+                WHERE t.task_id=?
+            )
+            SELECT task_id,backend,frozen_statement,shared_prelude,module_name,imports,merge_version,
+                status,dispatch_enabled,tags,root,progress,certificate_ready,
+                CASE WHEN backend='lean' AND (preflight_ready OR certificate_ready) THEN merged_source END AS source
+            FROM snapshot""",
+            (len(KPROOF_MAGIC) + 1, MAX_KPROOF_BYTES, len(KPROOF_MAGIC), KPROOF_MAGIC, task_id),
         ).fetchone()
     if task is None:
         raise KeyError(task_id)

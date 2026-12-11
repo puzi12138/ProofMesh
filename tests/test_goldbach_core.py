@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+from threading import Lock
+from types import SimpleNamespace
+
 import pytest
 
 from proofmesh import goldbach_policy
@@ -13,6 +17,7 @@ from proofmesh.goldbach_host import (
     OutboxState,
     classify_external_error,
     deterministic_submission_uuid,
+    gateway_snapshot,
     make_idempotency_key,
     validate_gateway_transition,
     validate_outbox_transition,
@@ -74,3 +79,58 @@ def test_goldbach_pg_outbox_policy_sync_state_and_runtime(pg_db):
         imports=[],
     )
     assert task_id == "L-demo-1"
+
+
+def test_gateway_snapshot_requires_a_current_readable_certificate(pg_db):
+    task_id = "L-certificate-fixture"
+    source = "toy source"
+    artifact = b"KPRF\x01\x00\xff\x80test"
+    source_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    artifact_sha = hashlib.sha256(artifact).hexdigest()
+    settings = SimpleNamespace(
+        lock=Lock(),
+        refresh=lambda: None,
+        goldbach_account="demo",
+        goldbach_claim_mode="manual",
+        goldbach_submit_format="kproof",
+        certificates_enabled=True,
+        service=SimpleNamespace(db=pg_db),
+    )
+    with pg_db.transaction() as conn:
+        conn.execute(
+            """INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,merged_source,merge_version)
+               VALUES (?,'Demo.Certificate','True','[]','lean','MERGED',?,2)""",
+            (task_id, source),
+        )
+        conn.execute(
+            """INSERT INTO nodes(task_id,node_id,statement,imports,status)
+               VALUES (?,'fixture-root','True','[]','VERIFIED')""",
+            (task_id,),
+        )
+        conn.execute(
+            """INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,
+                   status,created_at,artifact_sha256,dependency_json)
+               VALUES (?,2,?,'fixture','{}','READY',100,?,'[]')""",
+            (task_id, source_sha, artifact_sha),
+        )
+
+    for case in (
+        (2, source_sha, None, artifact_sha, "[]"),
+        (2, source_sha, b"wrong format", hashlib.sha256(b"wrong format").hexdigest(), "[]"),
+        (2, source_sha, artifact, "0" * 64, "[]"),
+        (2, source_sha, artifact, artifact_sha, "not JSON"),
+        (2, "0" * 64, artifact, artifact_sha, "[]"),
+        (1, source_sha, artifact, artifact_sha, "[]"),
+        (2, source_sha, artifact, artifact_sha, "[]"),
+    ):
+        with pg_db.transaction() as conn:
+            conn.execute(
+                """UPDATE certificate_jobs SET merge_version=?,source_sha256=?,artifact=?,
+                       artifact_sha256=?,dependency_json=? WHERE task_id=?""",
+                (*case, task_id),
+            )
+        ready = case == (2, source_sha, artifact, artifact_sha, "[]")
+        for submit_format in ("kproof", "lean"):
+            snapshot = gateway_snapshot(settings, task_id, submit_format=submit_format)
+            assert snapshot["certificate_ready"] is ready
+            assert snapshot["source"] == (source if ready else None)
